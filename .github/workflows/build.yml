@@ -1,3 +1,6 @@
+# Builds libghostty.dylib and GhosttyKit.xcframework from one pinned
+# ghostty-org/ghostty commit and publishes them as the release
+# ghostty-<short sha>. See README.md for the steps and the patch.
 name: build
 
 run-name: libghostty @ ${{ inputs.ghostty_ref }}
