@@ -20,3 +20,21 @@ index 85a91fb..5d4f078 100644
          }
      }
  
+diff --git a/src/build/GhosttyLib.zig b/src/build/GhosttyLib.zig
+index e340b59..92655db 100644
+--- a/src/build/GhosttyLib.zig
++++ b/src/build/GhosttyLib.zig
+@@ -110,6 +110,13 @@ pub fn initShared(
+     });
+     _ = try deps.add(lib);
+ 
++    // libghostty-build: the Metal renderer and the Dear ImGui Metal backend
++    // reference Metal symbols, but nothing links the framework because
++    // upstream only ever links this code into the app with Xcode.
++    if (deps.config.target.result.os.tag == .macos) {
++        lib.root_module.linkFramework("Metal", .{});
++    }
++
+     // On Windows with MSVC, building a DLL requires the full CRT library
+     // chain. linkLibC() (called via deps.add) provides msvcrt.lib, but
+     // that references symbols in vcruntime.lib and ucrt.lib. Zig's library

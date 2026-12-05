@@ -28,8 +28,7 @@ env:
   # Upstream's release workflow builds with this Xcode
   # (.github/workflows/release-tag.yml: `xcode-select -s`).
   XCODE_APP: /Applications/Xcode_27.1.app
-  ZIG_GLOBAL_CACHE_DIR: /Users/runner/zig/global-cache
-  ZIG_LOCAL_CACHE_DIR: /Users/runner/zig/local-cache
+  ZIG_CACHE_ROOT: /Users/runner/zig
   DYLIB_BUILD_COMMAND: zig build macos-dylib -Doptimize=ReleaseFast
   # Upstream's "Build GhosttyKit" release step, minus -Dversion-string
   # (the version comes from git instead).
@@ -78,7 +77,9 @@ jobs:
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: /Users/runner/zig
+          path: |
+            /Users/runner/zig
+            ghostty/zig-pkg
           key: zig-${{ steps.meta.outputs.zig }}-ghostty-${{ steps.meta.outputs.commit }}-${{ steps.meta.outputs.patches }}
 
       - name: Install Zig
@@ -86,6 +87,15 @@ jobs:
         with:
           version: ${{ steps.meta.outputs.zig }}
           use-cache: false # cached above, keyed by Ghostty commit
+
+      # setup-zig points both Zig cache variables at a directory of its own
+      # choosing. Point them back at the directory this workflow caches.
+      - name: Set Zig cache directories
+        run: |
+          {
+            echo "ZIG_GLOBAL_CACHE_DIR=$ZIG_CACHE_ROOT/global-cache"
+            echo "ZIG_LOCAL_CACHE_DIR=$ZIG_CACHE_ROOT/local-cache"
+          } >> "$GITHUB_ENV"
 
       - name: Install Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -153,7 +163,9 @@ jobs:
         if: always() && steps.cache.outputs.cache-hit != 'true' && steps.meta.outputs.commit != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: /Users/runner/zig
+          path: |
+            /Users/runner/zig
+            ghostty/zig-pkg
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Package

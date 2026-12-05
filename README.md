@@ -102,7 +102,7 @@ runners, while this workflow uses the GitHub-hosted `xcode-27` arm64 image.
 ## The patch
 
 [`patches/0001-build-add-macos-dylib-step.patch`](patches/0001-build-add-macos-dylib-step.patch)
-adds eleven lines to `build.zig`.
+changes two build files and no source file.
 
 Upstream's build already defines the shared library for every target
 (`GhosttyLib.initShared` in `src/build/GhosttyLib.zig`), but `build.zig` only
@@ -115,14 +115,22 @@ if (!config.target.result.os.tag.isDarwin()) {
 ```
 
 On macOS the only installed product is the static `GhosttyKit.xcframework`, so
-an unmodified tree cannot produce a dylib. The patch adds an `else` branch
-with a `macos-dylib` step that installs the already-defined library as
-`zig-out/lib/libghostty.dylib`. It changes no source file, no compile option
-and no existing step, which is why the xcframework can still be built
-unpatched in the same job.
+an unmodified tree cannot produce a dylib. The patch does two things:
+
+- In `build.zig` it adds an `else` branch with a `macos-dylib` step that
+  installs the already-defined library as `zig-out/lib/libghostty.dylib`.
+- In `GhosttyLib.initShared` it links the Metal framework on macOS. The Metal
+  renderer and the Dear ImGui Metal backend reference Metal symbols, and
+  nothing in the Zig build links the framework because upstream only links
+  this code into the app with Xcode. Without it the dylib fails to link with
+  undefined `MTL*` symbols.
+
+It changes no Ghostty source file and no existing step. The job reverts it
+before building the xcframework, so that is still built from the unpatched
+tree.
 
 If a future Ghostty commit moves that code, `git apply` fails and so does the
-job; refresh the patch against the new `build.zig`.
+job; refresh the patch against the new build files.
 
 ## License
 
