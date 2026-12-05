@@ -1,0 +1,224 @@
+name: build
+
+run-name: libghostty @ ${{ inputs.ghostty_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ghostty_ref:
+        description: ghostty-org/ghostty commit SHA or tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: write # create the release and its tag
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+concurrency:
+  group: build-${{ inputs.ghostty_ref }}
+  cancel-in-progress: false
+
+env:
+  # Upstream's release workflow builds with this Xcode
+  # (.github/workflows/release-tag.yml: `xcode-select -s`).
+  XCODE_APP: /Applications/Xcode_27.1.app
+  ZIG_GLOBAL_CACHE_DIR: /Users/runner/zig/global-cache
+  ZIG_LOCAL_CACHE_DIR: /Users/runner/zig/local-cache
+  DYLIB_BUILD_COMMAND: zig build macos-dylib -Doptimize=ReleaseFast
+  # Upstream's "Build GhosttyKit" release step, minus -Dversion-string
+  # (the version comes from git instead).
+  XCFRAMEWORK_BUILD_COMMAND: zig build -Doptimize=ReleaseFast -Demit-macos-app=false
+
+jobs:
+  build:
+    # GitHub-hosted arm64 image with Xcode 27 (macOS 27).
+    runs-on: xcode-27
+    timeout-minutes: 150
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Ghostty
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ghostty-org/ghostty
+          ref: ${{ inputs.ghostty_ref }}
+          path: ghostty
+          persist-credentials: false
+
+      - name: Resolve build inputs
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit="$(git -C ghostty rev-parse HEAD)"
+          tag="ghostty-${commit:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. Delete it (and its tag) to rebuild this commit."
+            exit 1
+          fi
+          zig="$(scripts/zig-version.sh ghostty)"
+          patches="$(cat patches/*.patch | shasum -a 256 | cut -d' ' -f1)"
+          {
+            echo "commit=$commit"
+            echo "tag=$tag"
+            echo "zig=$zig"
+            echo "patches=$patches"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Restore Zig cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /Users/runner/zig
+          key: zig-${{ steps.meta.outputs.zig }}-ghostty-${{ steps.meta.outputs.commit }}-${{ steps.meta.outputs.patches }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.meta.outputs.zig }}
+          use-cache: false # cached above, keyed by Ghostty commit
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: smoke/go.mod
+          cache-dependency-path: smoke/go.sum
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version
+          scripts/ensure-metal.sh
+          zig version
+
+      # The dylib comes first so a broken dylib fails the job early.
+      - name: Apply patches
+        working-directory: ghostty
+        run: |
+          for p in ../patches/*.patch; do
+            echo "applying $p"
+            git apply --verbose "$p"
+          done
+
+      - name: Build libghostty.dylib
+        working-directory: ghostty
+        run: |
+          $DYLIB_BUILD_COMMAND
+          ls -l zig-out/lib/libghostty.dylib
+
+      - name: Check dylib and record exported symbols
+        run: |
+          scripts/check-dylib.sh ghostty/zig-out/lib/libghostty.dylib ghostty/include/ghostty.h symbols.txt
+          cat symbols.txt
+
+      - name: Smoke test (Go + purego)
+        id: smoke
+        working-directory: smoke
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$RUNNER_TEMP/smoke" .
+          "$RUNNER_TEMP/smoke" "$GITHUB_WORKSPACE/ghostty/zig-out/lib/libghostty.dylib" | tee "$RUNNER_TEMP/smoke.out"
+          version="$(sed -n 's/^version=//p' "$RUNNER_TEMP/smoke.out")"
+          [[ -n "$version" ]] || { echo "::error::smoke test printed no version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The xcframework is built from the unpatched tree, the way upstream's
+      # release workflow builds it.
+      - name: Revert patches
+        working-directory: ghostty
+        run: |
+          for p in ../patches/*.patch; do
+            git apply --reverse "$p"
+          done
+          git status --short
+          git diff --quiet || { echo "::error::Ghostty tree is not pristine"; exit 1; }
+
+      - name: Build GhosttyKit.xcframework
+        working-directory: ghostty
+        run: |
+          $XCFRAMEWORK_BUILD_COMMAND
+          plutil -p macos/GhosttyKit.xcframework/Info.plist
+
+      - name: Save Zig cache
+        if: always() && steps.cache.outputs.cache-hit != 'true' && steps.meta.outputs.commit != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /Users/runner/zig
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Package
+        env:
+          GHOSTTY_REF: ${{ inputs.ghostty_ref }}
+          GHOSTTY_COMMIT: ${{ steps.meta.outputs.commit }}
+          GHOSTTY_VERSION: ${{ steps.smoke.outputs.version }}
+          ZIG_VERSION: ${{ steps.meta.outputs.zig }}
+          PATCH_SHA256: ${{ steps.meta.outputs.patches }}
+        run: |
+          scripts/package.sh ghostty dist
+          {
+            echo "### libghostty ${GHOSTTY_VERSION} (${GHOSTTY_COMMIT})"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo "<details><summary>Exported ghostty_* symbols ($(wc -l < symbols.txt | tr -d ' '))</summary>"
+            echo
+            echo '```'
+            cat symbols.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libghostty-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/
+            symbols.txt
+          if-no-files-found: error
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          GHOSTTY_REF: ${{ inputs.ghostty_ref }}
+          GHOSTTY_COMMIT: ${{ steps.meta.outputs.commit }}
+          GHOSTTY_VERSION: ${{ steps.smoke.outputs.version }}
+        run: |
+          {
+            echo "libghostty built from [ghostty-org/ghostty@${GHOSTTY_COMMIT:0:7}](https://github.com/ghostty-org/ghostty/commit/${GHOSTTY_COMMIT}) (requested ref: \`${GHOSTTY_REF}\`)."
+            echo
+            echo "Smoke test (Go + purego: dlopen, \`ghostty_init\`, \`ghostty_info\`) passed and reported version \`${GHOSTTY_VERSION}\`."
+            echo
+            echo '### BUILDINFO'
+            echo '```'
+            cat dist/BUILDINFO
+            echo '```'
+            echo '### SHA256SUMS'
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo "<details><summary>Exported ghostty_* symbols (nm -gU): $(wc -l < symbols.txt | tr -d ' ')</summary>"
+            echo
+            echo '```'
+            cat symbols.txt
+            echo '```'
+            echo "</details>"
+          } > notes.md
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "libghostty ${GHOSTTY_VERSION} (ghostty ${GHOSTTY_COMMIT:0:7})" \
+            --notes-file notes.md \
+            dist/libghostty.dylib \
+            dist/ghostty.h \
+            dist/GhosttyKit.xcframework.zip \
+            dist/SHA256SUMS \
+            dist/BUILDINFO
