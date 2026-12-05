@@ -1,0 +1,22 @@
+diff --git a/build.zig b/build.zig
+index 85a91fb..5d4f078 100644
+--- a/build.zig
++++ b/build.zig
+@@ -234,6 +234,17 @@ pub fn build(b: *std.Build) !void {
+                 lib_shared.install("ghostty-internal.so");
+                 lib_static.install("ghostty-internal.a");
+             }
++        } else {
++            // libghostty-build: upstream defines the shared library on
++            // macOS but never installs it. Expose it as its own step.
++            const dylib_step = b.step(
++                "macos-dylib",
++                "Build libghostty.dylib for macOS",
++            );
++            dylib_step.dependOn(&b.addInstallLibFile(
++                lib_shared.output,
++                "libghostty.dylib",
++            ).step);
+         }
+     }
+ 
