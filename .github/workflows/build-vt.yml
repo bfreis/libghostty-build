@@ -1,0 +1,268 @@
+# Builds libghostty-vt, Ghostty's standalone terminal-emulation library, as a
+# shared library for linux/arm64 and darwin/arm64 from one pinned
+# ghostty-org/ghostty commit, smoke-tests each one from Go through purego,
+# and publishes them as the release ghostty-vt-<short sha>. See README.md.
+name: build-vt
+
+run-name: libghostty-vt @ ${{ inputs.ghostty_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ghostty_ref:
+        description: ghostty-org/ghostty commit SHA or tag to build
+        required: true
+        default: vt-1.0.2
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+concurrency:
+  group: build-vt-${{ inputs.ghostty_ref }}
+  cancel-in-progress: false
+
+env:
+  # Upstream's own switch for the library (src/build/Config.zig), built
+  # natively for the runner it runs on.
+  BUILD_COMMAND: zig build -Demit-lib-vt -Doptimize=ReleaseFast
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      tag: ${{ steps.meta.outputs.tag }}
+      zig: ${{ steps.meta.outputs.zig }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Ghostty
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ghostty-org/ghostty
+          ref: ${{ inputs.ghostty_ref }}
+          path: ghostty
+          persist-credentials: false
+
+      - name: Resolve build inputs
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit="$(git -C ghostty rev-parse HEAD)"
+          tag="ghostty-vt-${commit:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. Delete it (and its tag) to rebuild this commit."
+            exit 1
+          fi
+          zig="$(scripts/zig-version.sh ghostty)"
+          {
+            echo "commit=$commit"
+            echo "tag=$tag"
+            echo "zig=$zig"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            ext: so
+          - platform: darwin-arm64
+            # GitHub-hosted arm64 macOS image, the one build.yml uses.
+            runner: xcode-27
+            ext: dylib
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      ASSET: libghostty-vt-${{ matrix.platform }}.${{ matrix.ext }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Ghostty
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ghostty-org/ghostty
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: ghostty
+          persist-credentials: false
+
+      # The library's version comes from a vt-* tag on the commit
+      # (libVersion in src/build/Config.zig); without the tag a release
+      # commit builds as <version>-dev+<hash>. A checkout by SHA has no tags.
+      - name: Fetch vt tags
+        run: |
+          git -C ghostty fetch --no-tags --depth=1 origin '+refs/tags/vt-*:refs/tags/vt-*'
+          echo "vt tags on HEAD: $(git -C ghostty tag --points-at HEAD 'vt-*' | paste -sd' ' -)"
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ needs.resolve.outputs.zig }}
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: smoke-vt/go.mod
+          cache-dependency-path: smoke-vt/go.sum
+
+      - name: Build libghostty-vt
+        working-directory: ghostty
+        run: |
+          zig version
+          $BUILD_COMMAND
+          ls -lR zig-out/lib
+          # zig-out/lib holds the real file plus versioned symlinks to it.
+          real="$(readlink -f "zig-out/lib/libghostty-vt.${{ matrix.ext }}")"
+          echo "real file: $real"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$real" "$GITHUB_WORKSPACE/out/$ASSET"
+
+      - name: Check library
+        run: scripts/check-vt-lib.sh "$GITHUB_WORKSPACE/out/$ASSET" ghostty "out/symbols-${{ matrix.platform }}.txt"
+
+      # Built with CGO_ENABLED=0 and run from an unrelated directory, loading
+      # the library only by its absolute path.
+      - name: Smoke test (Go + purego)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd smoke-vt && go version && go build -o "$RUNNER_TEMP/smoke-vt" .)
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/smoke-vt" "$GITHUB_WORKSPACE/out/$ASSET" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/out/smoke-${{ matrix.platform }}.txt"
+
+      - name: Record build facts
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          f="out/buildinfo-${{ matrix.platform }}"
+          k="${PLATFORM//-/_}"
+          {
+            echo "${k}_runner_label=${{ matrix.runner }}"
+            echo "${k}_runner_image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "${k}_runner_arch=$(uname -m)"
+            if [[ "$(uname -s)" == Darwin ]]; then
+              echo "${k}_os=macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+              echo "${k}_xcode=$(xcodebuild -version | paste -sd' ' -)"
+              echo "${k}_macos_sdk=$(xcrun -sdk macosx --show-sdk-version)"
+              echo "${k}_install_name=$(otool -D "out/$ASSET" | tail -n +2)"
+              echo "${k}_minos=$(otool -l "out/$ASSET" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+            else
+              echo "${k}_os=$(. /etc/os-release && echo "$PRETTY_NAME") ($(getconf GNU_LIBC_VERSION))"
+              echo "${k}_soname=$(readelf -d "out/$ASSET" | sed -nE 's/.*\(SONAME\).*\[(.*)\]/\1/p')"
+              echo "${k}_max_glibc_symbol=$(objdump -T "out/$ASSET" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n1)"
+            fi
+            echo "${k}_zig_version=$(zig version)"
+            echo "${k}_go_version=$(go env GOVERSION)"
+            echo "${k}_ghostty_version=$(sed -n 's/^ghostty_version=//p' "out/smoke-${{ matrix.platform }}.txt")"
+          } | tee "$f"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.resolve.outputs.tag }}-${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and its tag
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GHOSTTY_REF: ${{ inputs.ghostty_ref }}
+      GHOSTTY_COMMIT: ${{ needs.resolve.outputs.commit }}
+      ZIG_VERSION: ${{ needs.resolve.outputs.zig }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out Ghostty
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ghostty-org/ghostty
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: ghostty
+          persist-credentials: false
+
+      # The library's version comes from a vt-* tag on the commit
+      # (libVersion in src/build/Config.zig); without the tag a release
+      # commit builds as <version>-dev+<hash>. A checkout by SHA has no tags.
+      - name: Fetch vt tags
+        run: |
+          git -C ghostty fetch --no-tags --depth=1 origin '+refs/tags/vt-*:refs/tags/vt-*'
+          echo "vt tags on HEAD: $(git -C ghostty tag --points-at HEAD 'vt-*' | paste -sd' ' -)"
+
+      - name: Download build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ needs.resolve.outputs.tag }}-*
+          path: build
+          merge-multiple: true
+
+      - name: Package
+        run: scripts/package-vt.sh ghostty build dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists."
+            exit 1
+          fi
+          version="$(sed -n 's/^ghostty_vt_version=//p' dist/BUILDINFO)"
+          {
+            echo "libghostty-vt ${version} built from [ghostty-org/ghostty@${GHOSTTY_COMMIT:0:7}](https://github.com/ghostty-org/ghostty/commit/${GHOSTTY_COMMIT}) (requested ref: \`${GHOSTTY_REF}\`) with \`${BUILD_COMMAND}\`."
+            echo
+            echo "Both libraries passed the Go + purego smoke test (CGO_ENABLED=0) on their build runner before this release was created."
+            echo
+            echo '### BUILDINFO'
+            echo '```'
+            cat dist/BUILDINFO
+            echo '```'
+            echo '### SHA256SUMS'
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            for p in linux-arm64 darwin-arm64; do
+              echo "<details><summary>Smoke test output (${p})</summary>"
+              echo
+              echo '```'
+              cat "build/smoke-${p}.txt"
+              echo '```'
+              echo "</details>"
+            done
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "libghostty-vt ${version} (ghostty ${GHOSTTY_COMMIT:0:7})" \
+            --notes-file notes.md \
+            dist/libghostty-vt-linux-arm64.so \
+            dist/libghostty-vt-darwin-arm64.dylib \
+            dist/libghostty-vt-include.tar.gz \
+            dist/BUILDINFO \
+            dist/SHA256SUMS
