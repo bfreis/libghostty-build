@@ -122,6 +122,16 @@ jobs:
           go-version-file: smoke-vt/go.mod
           cache-dependency-path: smoke-vt/go.sum
 
+      # translate_c, a dependency of the build, pins aro as a git URL on
+      # codeberg.org. Zig fetches it while configuring, and when Codeberg is
+      # unavailable Zig 0.17.0 segfaults instead of reporting the error. Fetch
+      # the same commit from aro's GitHub repository instead. Zig hashes the
+      # package contents, so the build only uses it if the hash matches the
+      # one upstream pins; the step fails otherwise.
+      - name: Prefetch aro from GitHub
+        working-directory: ghostty
+        run: ../scripts/prefetch-aro.sh .
+
       - name: Build libghostty-vt
         working-directory: ghostty
         run: |
