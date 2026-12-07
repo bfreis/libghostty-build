@@ -7,6 +7,9 @@ so this repository does that step and the consumers (for example a Go client
 that loads the library with [purego](https://github.com/ebitengine/purego))
 are built elsewhere.
 
+A second workflow builds [libghostty-vt](#libghostty-vt), Ghostty's
+standalone terminal-emulation library, for linux/arm64 and darwin/arm64.
+
 ## What gets built
 
 For one pinned Ghostty commit, the `build` workflow produces:
@@ -34,7 +37,7 @@ The workflow fails, and publishes nothing, unless all of this holds:
 `libghostty` here means the full embedding API (`ghostty_app_*`,
 `ghostty_surface_*`, ...) that the macOS app uses. Upstream does not consider
 that API stable. It is not `libghostty-vt`, the separately versioned terminal
-emulation library.
+emulation library, which has [its own workflow](#libghostty-vt).
 
 ## Triggering a build
 
@@ -131,6 +134,98 @@ tree.
 
 If a future Ghostty commit moves that code, `git apply` fails and so does the
 job; refresh the patch against the new build files.
+
+## libghostty-vt
+
+The `build-vt` workflow ([`.github/workflows/build-vt.yml`](.github/workflows/build-vt.yml))
+builds libghostty-vt, Ghostty's standalone, separately versioned terminal
+emulation library (`include/ghostty/vt.h`), as a shared library that a Go
+program built with `CGO_ENABLED=0` can load with purego. It is independent of
+the `build` workflow above and uses no patches.
+
+| Asset | What it is |
+| --- | --- |
+| `libghostty-vt-linux-arm64.so` | ELF shared library for linux/arm64, glibc. Needs only `libc.so.6` and `libm.so.6`; the workflow fails if it needs a glibc symbol version newer than 2.41 (Debian 13). SONAME `libghostty-vt.so.1`. |
+| `libghostty-vt-darwin-arm64.dylib` | Mach-O dynamic library for macOS arm64 (minimum macOS 13), linked by upstream with Apple's linker and ad-hoc signed; not notarized. Needs only `libSystem`. Install name `@rpath/libghostty-vt.1.dylib`. |
+| `libghostty-vt-include.tar.gz` | The C headers from the same commit: `include/ghostty/vt.h` and `include/ghostty/vt/**/*.h`. |
+| `BUILDINFO` | `key=value` lines: Ghostty ref, commit and vt tag, the library version, the build command, and per platform the runner label and image, OS, Zig and Go versions, and SONAME / install name. |
+| `SHA256SUMS` | SHA-256 of the four files above. |
+
+Each build becomes a release tagged `ghostty-vt-<first 7 characters of the Ghostty commit>`.
+A commit that already has one is refused, as with the `build` workflow.
+
+```bash
+gh workflow run build-vt.yml --repo bfreis/libghostty-build -f ghostty_ref=vt-1.0.2
+```
+
+Give a `vt-*` tag, or the SHA of a commit that has one: the library takes its
+version from the `vt-X.Y.Z` tag on the commit, and an untagged commit reports
+`X.Y.Z-dev+<hash>`. The workflow fetches the `vt-*` tags even when given a SHA,
+and fails if a tagged commit reports a different version.
+
+### How the vt build works
+
+1. Resolve the ref to a commit, refuse it if the release exists, and read the
+   Zig version from `minimum_zig_version` in `build.zig.zon`.
+2. On two GitHub-hosted runners, each building for itself (no cross
+   compilation), run upstream's own option:
+   `zig build -Demit-lib-vt -Doptimize=ReleaseFast`.
+   - linux/arm64 on `ubuntu-24.04-arm`. The library is linked with LLD and
+     upstream's version script, which exports only `ghostty_*`.
+   - darwin/arm64 on the same `xcode-27` image the `build` workflow uses.
+     Upstream links the dylib with Apple's linker when the SDK is available.
+3. Check each library ([`scripts/check-vt-lib.sh`](scripts/check-vt-lib.sh)):
+   architecture, SONAME / install name, that its dependencies are only system
+   libraries (so it loads by absolute path from any directory), the glibc
+   symbol versions on Linux and the code signature on macOS, and that it
+   exports every function `vt.h` declares (minus three `static inline`
+   helpers) and exactly the symbols in upstream's ABI manifest
+   `src/terminal/c/abi/symbols.txt`.
+4. Run the smoke test on the same runner.
+5. In a third job, package the assets
+   ([`scripts/package-vt.sh`](scripts/package-vt.sh)), check that both
+   builds report the same version and export the same symbols, and create
+   the release. Nothing is published unless both builds and both smoke tests
+   pass.
+
+### The vt smoke test
+
+[`smoke-vt/`](smoke-vt/main.go) is a Go program built with `CGO_ENABLED=0`
+and purego v0.11.3. It runs from `$RUNNER_TEMP`, not the build directory,
+and loads the library only by its absolute path. Each signature in it is
+copied from the headers at the built ref. It:
+
+- checks `ghostty_build_info` reports a ReleaseFast build and prints
+  `ghostty_version()`;
+- creates an 80x24 terminal (`ghostty_terminal_new`), writes
+  `hello \x1b[1mworld\x1b[0m\r\n` (`ghostty_terminal_vt_write`), formats the
+  screen as plain text (`ghostty_formatter_terminal_new`,
+  `ghostty_formatter_set(EMIT, PLAIN)`, `ghostty_formatter_format_alloc`) and
+  requires `hello world` with no escape sequences;
+- requires `ghostty_snapshot_encode_alloc` to return a non-empty buffer;
+- passes a struct by value: `ghostty_terminal_scroll_viewport` with a
+  `GhosttyTerminalScrollViewport` (24 bytes, passed by reference under the
+  arm64 ABI) for TOP, ROW, DELTA in both directions and BOTTOM, checking the
+  scrollbar offset after each, and requires an unknown tag to be rejected;
+- passes and returns a float struct by value: a
+  `ghostty_mouse_event_set_position` / `_get_position` round-trip of a
+  `GhosttyMousePosition`;
+- frees every buffer (`ghostty_free`) and handle it created.
+
+### Consuming the vt assets
+
+```bash
+gh release download ghostty-vt-<short sha> --repo bfreis/libghostty-build --dir libghostty-vt
+```
+
+```bash
+cd libghostty-vt && sha256sum -c SHA256SUMS
+```
+
+On macOS, `shasum -a 256 -c SHA256SUMS` does the same check. Load the
+library by absolute path (`purego.Dlopen("/abs/path/libghostty-vt-linux-arm64.so", ...)`).
+The SONAME and install name only matter if you link against the file instead
+of loading it; then rename it or add a symlink with that name.
 
 ## License
 
