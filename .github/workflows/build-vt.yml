@@ -27,8 +27,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Upstream's own switch for the library (src/build/Config.zig), built
-  # natively for the runner it runs on.
+  # Upstream's own switch for the library (src/build/Config.zig), built on
+  # each runner for its own OS with an explicit -Dcpu (per platform below).
   BUILD_COMMAND: zig build -Demit-lib-vt -Doptimize=ReleaseFast
 
 jobs:
@@ -59,7 +59,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           commit="$(git -C ghostty rev-parse HEAD)"
-          tag="ghostty-vt-${commit:0:7}"
+          # -portable: built for a CPU baseline (see -Dcpu below), not for the
+          # runner's own CPU. ghostty-vt-573c4a2 predates this and was built
+          # for the runner's CPU, which uses SVE on linux/arm64.
+          tag="ghostty-vt-${commit:0:7}-portable"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::Release $tag already exists. Delete it (and its tag) to rebuild this commit."
             exit 1
@@ -80,15 +83,22 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             ext: so
+            # Generic ARMv8-A. Without -Dcpu Zig targets the runner's CPU
+            # (Neoverse V2, with SVE), and the library then dies with SIGILL
+            # on arm64 machines without SVE.
+            cpu: baseline
           - platform: darwin-arm64
             # GitHub-hosted arm64 macOS image, the one build.yml uses.
             runner: xcode-27
             ext: dylib
+            # The oldest Apple Silicon Mac, so the dylib runs on every one.
+            cpu: apple_m1
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
       ASSET: libghostty-vt-${{ matrix.platform }}.${{ matrix.ext }}
+      CPU: ${{ matrix.cpu }}
     steps:
       - name: Check out this repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,6 +132,16 @@ jobs:
           go-version-file: smoke-vt/go.mod
           cache-dependency-path: smoke-vt/go.sum
 
+      # See patches-vt/: a build-file change that keeps Highway's SVE code
+      # out of the linux/arm64 library. It changes nothing on macOS.
+      - name: Apply patches
+        working-directory: ghostty
+        run: |
+          for p in ../patches-vt/*.patch; do
+            echo "applying $p"
+            git apply --verbose "$p"
+          done
+
       # translate_c, a dependency of the build, pins aro as a git URL on
       # codeberg.org. Zig fetches it while configuring, and when Codeberg is
       # unavailable Zig 0.17.0 segfaults instead of reporting the error. Fetch
@@ -136,7 +156,7 @@ jobs:
         working-directory: ghostty
         run: |
           zig version
-          $BUILD_COMMAND
+          $BUILD_COMMAND "-Dcpu=$CPU"
           ls -lR zig-out/lib
           # zig-out/lib holds the real file plus versioned symlinks to it.
           real="$(readlink -f "zig-out/lib/libghostty-vt.${{ matrix.ext }}")"
@@ -146,6 +166,10 @@ jobs:
 
       - name: Check library
         run: scripts/check-vt-lib.sh "$GITHUB_WORKSPACE/out/$ASSET" ghostty "out/symbols-${{ matrix.platform }}.txt"
+
+      - name: Check for SVE instructions
+        if: runner.os == 'Linux'
+        run: scripts/check-no-sve.sh "out/$ASSET"
 
       # Built with CGO_ENABLED=0 and run from an unrelated directory, loading
       # the library only by its absolute path.
@@ -158,6 +182,34 @@ jobs:
           "$RUNNER_TEMP/smoke-vt" "$GITHUB_WORKSPACE/out/$ASSET" 2>&1 \
             | tee "$GITHUB_WORKSPACE/out/smoke-${{ matrix.platform }}.txt"
 
+      # The runner's CPU has SVE, so the native run can't show the library
+      # works without it. Run the same binary on an emulated Neoverse N1
+      # (ARMv8.2-A, no SVE), which reports no SVE in its hwcaps, so code
+      # that picks SVE at run time must not pick it either.
+      - name: Smoke test under qemu-aarch64 -cpu neoverse-n1 (no SVE)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
+          qemu-aarch64 --version | head -n1
+          cd "$RUNNER_TEMP"
+          # The hwcaps the emulated CPU reports must not include SVE
+          # (HWCAP_SVE, bit 22 of AT_HWCAP) or SVE2 (HWCAP2_SVE2, bit 1 of
+          # AT_HWCAP2). LD_SHOW_AUXV goes to the emulated process via -E;
+          # a child process would run natively and show the host's hwcaps.
+          auxv="$(qemu-aarch64 -cpu neoverse-n1 -E LD_SHOW_AUXV=1 /bin/true)"
+          hwcap="$(sed -nE 's/^AT_HWCAP:[[:space:]]+(0x)?([0-9a-f]+).*/\2/p' <<<"$auxv")"
+          hwcap2="$(sed -nE 's/^AT_HWCAP2:[[:space:]]+(0x)?([0-9a-f]+).*/\2/p' <<<"$auxv")"
+          echo "emulated AT_HWCAP=0x$hwcap AT_HWCAP2=0x$hwcap2"
+          [[ -n "$hwcap" && -n "$hwcap2" ]] || { echo "::error::could not read the emulated hwcaps"; echo "$auxv"; exit 1; }
+          if (( (0x$hwcap >> 22) & 1 || (0x$hwcap2 >> 1) & 1 )); then
+            echo "::error::qemu's neoverse-n1 reports SVE or SVE2"
+            exit 1
+          fi
+          echo "emulated CPU reports no SVE or SVE2"
+          qemu-aarch64 -cpu neoverse-n1 "$RUNNER_TEMP/smoke-vt" "$GITHUB_WORKSPACE/out/$ASSET" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/out/smoke-${{ matrix.platform }}-qemu-neoverse-n1.txt"
+
       - name: Record build facts
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -166,6 +218,9 @@ jobs:
           k="${PLATFORM//-/_}"
           {
             echo "${k}_runner_label=${{ matrix.runner }}"
+            echo "${k}_zig_cpu=$CPU"
+            echo "${k}_patches_sha256=$(cat patches-vt/*.patch | shasum -a 256 | cut -d' ' -f1)"
+            echo "${k}_build_command=$BUILD_COMMAND -Dcpu=$CPU"
             echo "${k}_runner_image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
             echo "${k}_runner_arch=$(uname -m)"
             if [[ "$(uname -s)" == Darwin ]]; then
@@ -178,6 +233,8 @@ jobs:
               echo "${k}_os=$(. /etc/os-release && echo "$PRETTY_NAME") ($(getconf GNU_LIBC_VERSION))"
               echo "${k}_soname=$(readelf -d "out/$ASSET" | sed -nE 's/.*\(SONAME\).*\[(.*)\]/\1/p')"
               echo "${k}_max_glibc_symbol=$(objdump -T "out/$ASSET" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n1)"
+              echo "${k}_sve_instructions=0"
+              echo "${k}_qemu_smoke_test=$(qemu-aarch64 --version | head -n1 | awk '{print $3}') -cpu neoverse-n1: $(tail -n1 "out/smoke-${PLATFORM}-qemu-neoverse-n1.txt")"
             fi
             echo "${k}_zig_version=$(zig version)"
             echo "${k}_go_version=$(go env GOVERSION)"
@@ -244,9 +301,9 @@ jobs:
           fi
           version="$(sed -n 's/^ghostty_vt_version=//p' dist/BUILDINFO)"
           {
-            echo "libghostty-vt ${version} built from [ghostty-org/ghostty@${GHOSTTY_COMMIT:0:7}](https://github.com/ghostty-org/ghostty/commit/${GHOSTTY_COMMIT}) (requested ref: \`${GHOSTTY_REF}\`) with \`${BUILD_COMMAND}\`."
+            echo "libghostty-vt ${version} built from [ghostty-org/ghostty@${GHOSTTY_COMMIT:0:7}](https://github.com/ghostty-org/ghostty/commit/${GHOSTTY_COMMIT}) (requested ref: \`${GHOSTTY_REF}\`) with \`${BUILD_COMMAND} -Dcpu=baseline\` (linux-arm64) and \`${BUILD_COMMAND} -Dcpu=apple_m1\` (darwin-arm64)."
             echo
-            echo "Both libraries passed the Go + purego smoke test (CGO_ENABLED=0) on their build runner before this release was created."
+            echo "Both libraries passed the Go + purego smoke test (CGO_ENABLED=0) on their build runner before this release was created. The linux-arm64 library also passed it under \`qemu-aarch64 -cpu neoverse-n1\` (no SVE) and contains no SVE instructions. One build-file patch is applied (patches-vt/), which disables Highway's SVE targets on linux/arm64."
             echo
             echo '### BUILDINFO'
             echo '```'
@@ -256,7 +313,7 @@ jobs:
             echo '```'
             cat dist/SHA256SUMS
             echo '```'
-            for p in linux-arm64 darwin-arm64; do
+            for p in linux-arm64 linux-arm64-qemu-neoverse-n1 darwin-arm64; do
               echo "<details><summary>Smoke test output (${p})</summary>"
               echo
               echo '```'

@@ -141,18 +141,24 @@ The `build-vt` workflow ([`.github/workflows/build-vt.yml`](.github/workflows/bu
 builds libghostty-vt, Ghostty's standalone, separately versioned terminal
 emulation library (`include/ghostty/vt.h`), as a shared library that a Go
 program built with `CGO_ENABLED=0` can load with purego. It is independent of
-the `build` workflow above and applies no patches to Ghostty.
+the `build` workflow above. It applies one build-file patch to Ghostty, described [below](#the-vt-patch).
 
 | Asset | What it is |
 | --- | --- |
-| `libghostty-vt-linux-arm64.so` | ELF shared library for linux/arm64, glibc. Needs only `libc.so.6` and `libm.so.6`; the workflow fails if it needs a glibc symbol version newer than 2.41 (Debian 13). SONAME `libghostty-vt.so.1`. |
-| `libghostty-vt-darwin-arm64.dylib` | Mach-O dynamic library for macOS arm64 (minimum macOS 13), linked by upstream with Apple's linker and ad-hoc signed; not notarized. Needs only `libSystem`. Install name `@rpath/libghostty-vt.1.dylib`. |
+| `libghostty-vt-linux-arm64.so` | ELF shared library for linux/arm64, glibc, built for generic ARMv8-A (`-Dcpu=baseline`) and checked to contain no SVE instructions. Needs only `libc.so.6` and `libm.so.6`; the workflow fails if it needs a glibc symbol version newer than 2.41 (Debian 13). SONAME `libghostty-vt.so.1`. |
+| `libghostty-vt-darwin-arm64.dylib` | Mach-O dynamic library for macOS arm64 (minimum macOS 13), built for the Apple M1 (`-Dcpu=apple_m1`) so it runs on every Apple Silicon Mac, linked by upstream with Apple's linker and ad-hoc signed; not notarized. Needs only `libSystem`. Install name `@rpath/libghostty-vt.1.dylib`. |
 | `libghostty-vt-include.tar.gz` | The C headers from the same commit: `include/ghostty/vt.h` and `include/ghostty/vt/**/*.h`. |
-| `BUILDINFO` | `key=value` lines: Ghostty ref, commit and vt tag, the library version, the build command, and per platform the runner label and image, OS, Zig and Go versions, and SONAME / install name. |
+| `BUILDINFO` | `key=value` lines: Ghostty ref, commit and vt tag, the library version, the build command, and per platform the `-Dcpu` value and full build command, the runner label and image, OS, Zig and Go versions, and SONAME / install name. |
 | `SHA256SUMS` | SHA-256 of the four files above. |
 
-Each build becomes a release tagged `ghostty-vt-<first 7 characters of the Ghostty commit>`.
+Each build becomes a release tagged `ghostty-vt-<first 7 characters of the Ghostty commit>-portable`.
 A commit that already has one is refused, as with the `build` workflow.
+
+The `-portable` suffix marks builds with an explicit CPU baseline. The one
+earlier release, `ghostty-vt-573c4a2`, was built without `-Dcpu`, so Zig
+targeted the runner's own CPU (a Neoverse V2 with SVE) and its linux/arm64
+library dies with SIGILL on arm64 machines without SVE. It is kept as it was;
+use `ghostty-vt-573c4a2-portable` instead.
 
 ```bash
 gh workflow run build-vt.yml --repo bfreis/libghostty-build -f ghostty_ref=vt-1.0.2
@@ -168,12 +174,15 @@ and fails if a tagged commit reports a different version.
 1. Resolve the ref to a commit, refuse it if the release exists, and read the
    Zig version from `minimum_zig_version` in `build.zig.zon`.
 2. On two GitHub-hosted runners, each building for itself (no cross
-   compilation), run upstream's own option:
-   `zig build -Demit-lib-vt -Doptimize=ReleaseFast`.
-   - linux/arm64 on `ubuntu-24.04-arm`. The library is linked with LLD and
-     upstream's version script, which exports only `ghostty_*`.
-   - darwin/arm64 on the same `xcode-27` image the `build` workflow uses.
-     Upstream links the dylib with Apple's linker when the SDK is available.
+   compilation), run upstream's own option with an explicit CPU:
+   `zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dcpu=<cpu>`. Without
+   `-Dcpu`, Zig builds for the CPU it runs on.
+   - linux/arm64 on `ubuntu-24.04-arm` with `-Dcpu=baseline` (generic
+     ARMv8-A). The library is linked with LLD and upstream's version
+     script, which exports only `ghostty_*`.
+   - darwin/arm64 on the same `xcode-27` image the `build` workflow uses,
+     with `-Dcpu=apple_m1`. Upstream links the dylib with Apple's linker
+     when the SDK is available.
    - Before building, [`scripts/prefetch-aro.sh`](scripts/prefetch-aro.sh)
      fetches aro (the C compiler behind translate_c) from
      `github.com/Vexu/arocc` at the commit upstream pins. translate_c pins it
@@ -188,12 +197,37 @@ and fails if a tagged commit reports a different version.
    exports every function `vt.h` declares (minus three `static inline`
    helpers) and exactly the symbols in upstream's ABI manifest
    `src/terminal/c/abi/symbols.txt`.
-4. Run the smoke test on the same runner.
+   On Linux, also disassemble the library
+   ([`scripts/check-no-sve.sh`](scripts/check-no-sve.sh)) and fail on any
+   instruction that uses an SVE register (`z0`-`z31`, `p0`-`p15`) or another
+   SVE-only instruction (`rdvl`, `cntd`, ...).
+4. Run the smoke test on the same runner. On Linux, run it a second time
+   under `qemu-aarch64 -cpu neoverse-n1`, an emulated ARMv8.2-A CPU without
+   SVE, after checking that its hwcaps report no SVE. The runner's own CPU
+   has SVE, so only the emulated run shows the library works without it.
 5. In a third job, package the assets
    ([`scripts/package-vt.sh`](scripts/package-vt.sh)), check that both
    builds report the same version and export the same symbols, and create
-   the release. Nothing is published unless both builds and both smoke tests
-   pass.
+   the release. Nothing is published unless both builds and all three smoke
+   test runs pass.
+
+### The vt patch
+
+[`patches-vt/0001-build-disable-highway-sve-targets-on-linux-aarch64.patch`](patches-vt/0001-build-disable-highway-sve-targets-on-linux-aarch64.patch)
+changes one build file, `src/build/SharedDeps.zig`, and no source file.
+
+Ghostty's UTF-8 decoder (`src/simd/vt.cpp`) uses Highway, which compiles a
+copy of it for each SIMD target and picks one at run time from the CPU's
+hwcaps. On linux/arm64 that includes four SVE copies (`N_SVE`, `N_SVE2`,
+`N_SVE_256`, `N_SVE2_128`), whatever `-Dcpu` says: with `-Dcpu=baseline`
+they were the only SVE code left, 230 instructions. Highway would only run
+them on a CPU that reports SVE, but the release promises a library with no
+SVE at all, so the patch adds those four targets to `HWY_DISABLED_TARGETS`
+(as upstream already does for AVX-512 on x86_64) on linux/aarch64 only. The
+decoder then uses NEON on every arm64 CPU. macOS builds are unchanged.
+
+If a future Ghostty commit moves that code, `git apply` fails and so does
+the job; refresh the patch against the new file.
 
 ### The vt smoke test
 
@@ -222,7 +256,7 @@ copied from the headers at the built ref. It:
 ### Consuming the vt assets
 
 ```bash
-gh release download ghostty-vt-<short sha> --repo bfreis/libghostty-build --dir libghostty-vt
+gh release download ghostty-vt-<short sha>-portable --repo bfreis/libghostty-build --dir libghostty-vt
 ```
 
 ```bash
