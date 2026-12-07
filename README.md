@@ -141,7 +141,7 @@ The `build-vt` workflow ([`.github/workflows/build-vt.yml`](.github/workflows/bu
 builds libghostty-vt, Ghostty's standalone, separately versioned terminal
 emulation library (`include/ghostty/vt.h`), as a shared library that a Go
 program built with `CGO_ENABLED=0` can load with purego. It is independent of
-the `build` workflow above and uses no patches.
+the `build` workflow above and applies no patches to Ghostty.
 
 | Asset | What it is |
 | --- | --- |
@@ -174,6 +174,13 @@ and fails if a tagged commit reports a different version.
      upstream's version script, which exports only `ghostty_*`.
    - darwin/arm64 on the same `xcode-27` image the `build` workflow uses.
      Upstream links the dylib with Apple's linker when the SDK is available.
+   - Before building, [`scripts/prefetch-aro.sh`](scripts/prefetch-aro.sh)
+     fetches aro (the C compiler behind translate_c) from
+     `github.com/Vexu/arocc` at the commit upstream pins. translate_c pins it
+     as a Codeberg git URL, and when Codeberg is down Zig 0.17.0 segfaults
+     while configuring the build instead of reporting the fetch error. The
+     script requires Zig to compute exactly the hash upstream pins, so the
+     package is identical; it changes no Ghostty file.
 3. Check each library ([`scripts/check-vt-lib.sh`](scripts/check-vt-lib.sh)):
    architecture, SONAME / install name, that its dependencies are only system
    libraries (so it loads by absolute path from any directory), the glibc
