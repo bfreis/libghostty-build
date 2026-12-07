@@ -1,0 +1,25 @@
+diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
+index f0a789b..b65384b 100644
+--- a/src/build/SharedDeps.zig
++++ b/src/build/SharedDeps.zig
+@@ -956,6 +956,20 @@ pub fn addSimd(
+             b.fmt("-DHWY_DISABLED_TARGETS={}", .{HWY_DISABLED_TARGETS}),
+         );
+ 
++        // libghostty-build: leave Highway's SVE targets out of linux/aarch64
++        // builds, so the library contains no SVE instructions at all and
++        // the NEON code path is the only one. Highway only picks SVE code
++        // when the CPU reports SVE, but the release promises a library that
++        // has none. Values from hwy/detect_targets.h (HWY_ALL_SVE).
++        const HWY_SVE2_128: c_int = 1 << 18;
++        const HWY_SVE_256: c_int = 1 << 19;
++        const HWY_SVE2: c_int = 1 << 23;
++        const HWY_SVE: c_int = 1 << 24;
++        if (target.result.cpu.arch == .aarch64 and target.result.os.tag == .linux) try flags.append(
++            b.allocator,
++            b.fmt("-DHWY_DISABLED_TARGETS={}", .{HWY_SVE2_128 | HWY_SVE_256 | HWY_SVE2 | HWY_SVE}),
++        );
++
+         // MSVC requires explicit std specification otherwise these
+         // are guarded, at least on Windows 2025. Doing it unconditionally
+         // doesn't cause any issues on other platforms and ensures we get

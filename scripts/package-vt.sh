@@ -53,7 +53,7 @@ tar -tzf "$dist/libghostty-vt-include.tar.gz"
   echo "ghostty_vt_tag=${vt_tag:-none}"
   echo "ghostty_vt_version=$versions"
   echo "zig_version_pinned_by_ghostty=$ZIG_VERSION"
-  echo "build_command=$BUILD_COMMAND"
+  echo "build_command=$BUILD_COMMAND -Dcpu=<per platform: see *_zig_cpu and *_build_command>"
   for p in "${platforms[@]}"; do
     grep -v "^${p//-/_}_ghostty_version=" "$build/buildinfo-$p"
   done
